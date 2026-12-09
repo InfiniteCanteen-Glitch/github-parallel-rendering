@@ -1,0 +1,8 @@
+__pycache__/
+*.mp4
+*.jpg
+segments/
+list.txt
+final.mp4
+seg_*.mp4
+bench_*.mp4
