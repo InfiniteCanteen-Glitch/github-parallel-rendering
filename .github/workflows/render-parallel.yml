@@ -1,0 +1,100 @@
+# Parallel video rendering on GitHub Actions (matrix of chunk jobs + stitch job).
+#
+# Installed at .github/workflows/render-parallel.yml. Trigger it from the
+# Actions tab ("Run workflow") and pick total frames + workers. See README.md
+# for the full walkthrough, inputs, and limits.
+#
+# Each matrix job renders one frame range on its own runner (its own CPUs — this
+# is where the real speedup comes from), uploads its segment, and the stitch job
+# joins segments with stream copy (no re-encode).
+#
+# Remotion variant: instead of the Python chunk command, each job can run
+#   npx remotion render MyComp seg.mp4 --frames=<start>-<end>
+# or call the ready-made reusable workflow from
+#   yuvraj108c/Remotion-Matrix-Renderer (see PARALLEL_RENDERING.md).
+
+name: Render video (parallel)
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      total_frames:
+        description: "Total frames to render"
+        required: true
+        default: "180"
+      workers:
+        description: "Parallel chunk jobs (keep under 50)"
+        required: true
+        default: "4"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          total = max(1, int("${{ inputs.total_frames }}"))
+          # Cap at 50: beyond that, runner availability and HTTP limits
+          # erase the gains (see README).
+          workers = max(1, min(int("${{ inputs.workers }}"), total, 50))
+          bounds = [round(i * total / workers) for i in range(workers + 1)]
+          chunks = [{"index": i, "start": bounds[i], "end": bounds[i + 1]}
+                    for i in range(workers) if bounds[i + 1] > bounds[i]]
+          print("matrix=" + json.dumps({"include": chunks}))
+          PY
+
+  render-chunk:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ffmpeg + Pillow
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+          pip install -r requirements.txt
+      - name: Render chunk ${{ matrix.index }} (frames ${{ matrix.start }}-${{ matrix.end }})
+        run: |
+          python3 05_parallel_render.py \
+            --frames "${{ inputs.total_frames }}" \
+            --chunk-start "${{ matrix.start }}" \
+            --chunk-end "${{ matrix.end }}" \
+            --segment "seg_${{ matrix.index }}.mp4"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: segment-${{ matrix.index }}
+          path: seg_${{ matrix.index }}.mp4
+          retention-days: 1
+
+  stitch:
+    needs: render-chunk
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: segment-*
+          path: segments
+      - name: Join segments (stream copy, no re-encode)
+        run: |
+          ls segments/*/seg_*.mp4 | sort -V | sed "s/^/file '/;s/$/'/" > list.txt
+          cat list.txt
+          ffmpeg -y -f concat -safe 0 -i list.txt -c copy -movflags +faststart final.mp4
+          ffprobe -v error -show_entries format=duration -show_entries stream=nb_frames final.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: final-video
+          path: final.mp4
