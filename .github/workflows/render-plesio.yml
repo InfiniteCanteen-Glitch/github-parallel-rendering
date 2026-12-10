@@ -1,0 +1,93 @@
+name: Render Plesio (parallel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      total_frames:
+        description: "Total frames to render"
+        required: true
+        default: "288"
+      workers:
+        description: "Parallel workers (1-50)"
+        required: true
+        default: "12"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        run: |
+          python3 - <<'PY'
+          import json, os
+          total = max(1, int("${{ inputs.total_frames }}"))
+          workers = min(50, max(1, int("${{ inputs.workers }}"))
+          workers = min(workers, total)
+          base, extra = divmod(total, workers)
+          chunks, start = [], 1
+          for i in range(workers):
+              size = base + (1 if i < extra else 0)
+              end = start + size - 1
+              chunks.append({"index": i, "start": start, "end": end})
+              start = end + 1
+          matrix = {"include": chunks}
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps(matrix) + "\n")
+          print(matrix)
+          PY
+
+  render-chunk:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender and EGL libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq blender libegl1 libgl1 libxkbcommon0 libxi6 libxrender1 libxfixes3 libxxf86vm1
+          blender --version | head -1
+      - name: Render chunk ${{ matrix.index }} (frames ${{ matrix.start }}-${{ matrix.end }})
+        run: |
+          mkdir -p frames
+          blender -b -P plesio/plesio_test_animation.py \
+            --python-expr "import bpy; bpy.context.scene.render.resolution_percentage=100" \
+            -o frames/frame_ -F PNG -s ${{ matrix.start }} -e ${{ matrix.end }} -a
+          ls frames | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.index }}
+          path: frames/
+          if-no-files-found: error
+
+  stitch:
+    needs: render-chunk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frames-*
+          merge-multiple: true
+          path: frames
+      - name: Encode and verify
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          echo "frames: $(ls frames/*.png | wc -l)"
+          ffmpeg -y -v error -framerate 24 -i frames/frame_%04d.png \
+            -c:v libx264 -crf 18 -pix_fmt yuv420p -movflags +faststart plesio_test.mp4
+          ffprobe -v error -select_streams v:0 \
+            -show_entries stream=width,height,nb_frames,r_frame_rate \
+            -show_entries format=duration,size -of default=noprint_wrappers=1 plesio_test.mp4
+          ffmpeg -v error -i plesio_test.mp4 -f null - && echo "decode clean"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plesio-video
+          path: plesio_test.mp4
+          if-no-files-found: error
