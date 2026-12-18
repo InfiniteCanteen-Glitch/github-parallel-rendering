@@ -1,0 +1,92 @@
+name: Render Nuclear Cargo Submarine (parallel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      total_frames:
+        description: "Total frames to render"
+        required: true
+        default: "1790"
+      workers:
+        description: "Parallel workers (1-50)"
+        required: true
+        default: "20"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        run: |
+          python3 - <<'PY'
+          import json, os
+          total = max(1, int("${{ inputs.total_frames }}"))
+          workers = min(50, max(1, int("${{ inputs.workers }}")))
+          workers = min(workers, total)
+          base, extra = divmod(total, workers)
+          chunks, start = [], 1
+          for i in range(workers):
+              size = base + (1 if i < extra else 0)
+              end = start + size - 1
+              chunks.append({"index": i, "start": start, "end": end})
+              start = end + 1
+          matrix = {"include": chunks}
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps(matrix) + "\n")
+          print(matrix)
+          PY
+
+  render-chunk:
+    needs: plan
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender and EGL libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends blender libegl1 libgl1 libxkbcommon0 libxi6 libxrender1 libxfixes3 libxxf86vm1
+          blender --version | head -1
+      - name: Render chunk ${{ matrix.index }} (frames ${{ matrix.start }}-${{ matrix.end }})
+        run: |
+          blender -b -P nuclear-cargo-submarine/cargo_sub/render_chunk.py -- \
+            --frames ${{ matrix.start }} ${{ matrix.end }} \
+            --out "$PWD/out"
+          echo "chunk frames: $(ls out/frame_*.png | wc -l)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.index }}
+          path: out/
+          if-no-files-found: error
+
+  stitch:
+    needs: render-chunk
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frames-*
+          merge-multiple: true
+          path: frames
+      - name: Encode silent video and verify
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          echo "frames: $(ls frames/frame_*.png | wc -l)"
+          ffmpeg -y -v error -framerate 30 -i frames/frame_%04d.png \
+            -c:v libx264 -crf 18 -pix_fmt yuv420p -movflags +faststart nuclear_cargo_sub_silent.mp4
+          ffprobe -v error -select_streams v:0 \
+            -show_entries stream=width,height,nb_frames,r_frame_rate \
+            -show_entries format=duration,size -of default=noprint_wrappers=1 nuclear_cargo_sub_silent.mp4
+          ffmpeg -v error -i nuclear_cargo_sub_silent.mp4 -f null - && echo "decode clean"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nuclear-cargo-submarine-video
+          path: nuclear_cargo_sub_silent.mp4
+          if-no-files-found: error
